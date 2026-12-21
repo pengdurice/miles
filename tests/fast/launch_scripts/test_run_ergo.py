@@ -1,5 +1,7 @@
-import pytest
+import json
+import shlex
 
+import pytest
 from tests.fast.launch_scripts.py_harness import (
     REPO_ROOT,
     call_entrypoint,
@@ -7,6 +9,9 @@ from tests.fast.launch_scripts.py_harness import (
     import_launch_script,
     install_command_recorder,
 )
+from tests.fast.utils.command_recorder import patch_helper
+
+from miles.utils.external_utils.command_utils.ray_backend.backend import RayCommandBackend
 
 
 def _train_command(monkeypatch, tmp_path, overrides):
@@ -49,6 +54,29 @@ def test_hopper_defaults_switch_to_mxfp4_marlin_fa3_and_cpu_peak(monkeypatch, tm
         {"hardware": hardware, "model_name": "Ergo", "num_nodes": 2, "num_gpus_per_node": 8},
     )
     assert "--colocate-memory-peak-device cpu" in full_model
+
+
+def _runtime_env(command):
+    arg = next(arg for arg in shlex.split(command) if arg.startswith("--runtime-env-json="))
+    return json.loads(arg.split("=", 1)[1])["env_vars"]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({"hardware": "H100"}, "0"),
+        ({"hardware": "H200"}, "0"),
+        ({"hardware": "H100", "extra_env_vars": '{"NCCL_NVLS_ENABLE": "1"}'}, "1"),
+        ({"hardware": "GB300", "num_nodes": 1, "num_gpus_per_node": 4}, "1"),
+    ],
+)
+def test_hopper_turns_nvls_off_over_the_nvlink_probe_and_extra_env_vars_still_win(
+    monkeypatch, tmp_path, overrides, expected
+):
+    """On an NVLink host the backend's probe turns NVLS on; Hopper turns it off, --extra-env-vars overrides both."""
+    patch_helper(monkeypatch, "_check_has_nvlink", lambda self: True, backend_class=RayCommandBackend)
+    command = _train_command(monkeypatch, tmp_path, overrides)
+    assert _runtime_env(command)["NCCL_NVLS_ENABLE"] == expected
 
 
 def test_h200_rollout_bf16_keeps_deep_gemm_and_torch_dist_while_using_fa3_and_cpu_peak(monkeypatch, tmp_path):

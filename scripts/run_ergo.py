@@ -1,7 +1,7 @@
 """Ergo RL launcher: full-parameter or LoRA GRPO with a bf16 Megatron trainer and quantized sglang rollout.
 
-Blackwell defaults to online-MXFP8 DeepGEMM rollout; Hopper (H100, H200) defaults to MXFP4 Marlin rollout and FA3
-attention.
+Blackwell defaults to online-MXFP8 DeepGEMM rollout; Hopper (H100, H200) defaults to MXFP4 Marlin rollout, FA3
+attention and NVLS off.
 Requires a bf16 or MXFP4 Ergo checkpoint at {model_dir}/{model_name}; prepare-download fetches the bf16 export
 (Ergo-4layer is its first four layers: the dense layer 0, MoE layers 1-3 with all 256 experts, layer 3 global;
 Ergo-4layer-64experts keeps the first 64 routed experts of each MoE layer).
@@ -509,6 +509,9 @@ def _train(args: ScriptArgs) -> None:
             "NCCL_TIMEOUT": "3600",
             # sglang's membind pins the whole TMS host backup to one NUMA node, which cannot hold it
             "SGLANG_NUMA_BIND_V2": "0",
+            # On Hopper, NVLS buffers keep ~4 GB more per GPU in use while the trainer is offloaded and the engine
+            # sleeps. This replaces the backend's NVLink probe, which turns NVLS on; --extra-env-vars still wins.
+            **({"NCCL_NVLS_ENABLE": "0"} if args.is_hopper else {}),
         },
         megatron_path=args.megatron_path,
     )

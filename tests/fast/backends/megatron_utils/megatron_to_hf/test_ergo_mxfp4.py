@@ -8,7 +8,7 @@ from miles.backends.megatron_utils.megatron_config import MegatronArgsNamespace
 from miles.backends.megatron_utils.megatron_to_hf import convert_to_hf
 from miles.backends.megatron_utils.megatron_to_hf.processors import quantize_params
 from miles.utils.args.runtime import TrainerConfig
-from miles.utils.mxfp4 import E2M1_MAX, E2M1_VALUES, MXFP4_GROUP_SIZE, dequantize_mxfp4
+from miles.utils.mxfp4 import E2M1_MAX, E2M1_VALUES, MXFP4_GROUP_SIZE, dequantize_mxfp4, pack_mxfp4_rows
 
 HIDDEN, EXPERT_WIDTH = 64, 96
 MXFP4_CONFIG = {"quant_method": "mxfp4"}
@@ -92,3 +92,36 @@ def test_routed_expert_outside_an_expert_slab_is_rejected():
             [("model.layers.1.mlp.experts.3.up_proj.weight", weight)],
             MXFP4_CONFIG,
         )
+
+
+@pytest.mark.parametrize("quantization_config", [None, MXFP4_CONFIG])
+def test_frozen_mxfp4_expert_exports_the_values_it_encodes(quantization_config):
+    """A LoRA trainer's packed expert syncs its exact values, to a bf16 engine as bf16 and to an MXFP4 one packed.
+    The codes are random, so many blocks do not reach E2M1_MAX and repack under another scale."""
+    generator = torch.Generator().manual_seed(0)
+    codes = torch.randint(0, 256, (EXPERT_WIDTH, HIDDEN // 2), dtype=torch.uint8, generator=generator)
+    codes[: EXPERT_WIDTH // 2] &= 0b10111011  # magnitudes up to 1.5
+    codes[0] = 0
+    scales = torch.randint(
+        100, 130, (EXPERT_WIDTH, HIDDEN // MXFP4_GROUP_SIZE), dtype=torch.uint8, generator=generator
+    )
+    expected = dequantize_mxfp4(codes, scales, MXFP4_GROUP_SIZE)
+
+    converted = dict(
+        convert_to_hf(
+            ARGS,
+            "ergo",
+            "module.module.decoder.layers.1.mlp.experts.linear_fc1.weight3",
+            pack_mxfp4_rows(codes, scales, MXFP4_GROUP_SIZE),
+            quantization_config,
+        )
+    )
+
+    (weight,) = converted["layers.1.feed_forward.up_proj[3:4]"]
+    if quantization_config is None:
+        assert converted.keys() == {"layers.1.feed_forward.up_proj[3:4]"}
+        assert weight.dtype == torch.bfloat16
+        assert torch.equal(weight, expected.t())
+        return
+    (scale,) = converted["layers.1.feed_forward.up_proj_scale[3:4]"]
+    assert torch.equal(dequantize_mxfp4(weight, scale, MXFP4_GROUP_SIZE), expected)

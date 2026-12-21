@@ -1,6 +1,7 @@
 """Ergo RL launcher: full-parameter or LoRA GRPO with a bf16 Megatron trainer and quantized sglang rollout.
 
-Blackwell defaults to online-MXFP8 DeepGEMM rollout; H200 defaults to MXFP4 Marlin rollout and FA3 attention.
+Blackwell defaults to online-MXFP8 DeepGEMM rollout; Hopper (H100, H200) defaults to MXFP4 Marlin rollout and FA3
+attention.
 Requires a bf16 or MXFP4 Ergo checkpoint at {model_dir}/{model_name}; prepare-download fetches the bf16 export
 (Ergo-4layer is its first four layers: the dense layer 0, MoE layers 1-3 with all 256 experts, layer 3 global;
 Ergo-4layer-64experts keeps the first 64 routed experts of each MoE layer).
@@ -105,7 +106,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     recipe: Literal["custom", "dapo-math-lora"] = "custom"
     train_mode: Literal["full", "lora"] | None = None
     task: Literal["gsm8k", "dapo-math"] | None = None
-    hardware: Literal["auto", "H200", "B200", "B300", "GB200", "GB300"] = "auto"
+    hardware: Literal["auto", "H100", "H200", "B200", "B300", "GB200", "GB300"] = "auto"
     num_gpus_per_node: int | None = None
 
     data_dir: str = "/root/datasets"
@@ -122,7 +123,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     rollout_tp_size: int | None = None
     # None: offload, except the resident full-parameter toy
     offload_train: bool | None = None
-    # serve the experts in bf16 instead of MXFP8 (Blackwell) / MXFP4 (H200), to isolate quantization gaps
+    # serve the experts in bf16 instead of MXFP8 (Blackwell) / MXFP4 (Hopper), to isolate quantization gaps
     rollout_bf16: bool = False
     # the engine's lm head in fp32; the trainer's logits are bf16
     rollout_fp32_lm_head: bool = True
@@ -223,7 +224,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
     @property
     def is_hopper(self) -> bool:
-        return self.hardware == "H200"
+        return U.GENERATION_HARDWARE[self.hardware] == "Hopper"
 
     @property
     def hopper_mxfp4(self) -> bool:
@@ -325,7 +326,7 @@ def prepare_torch_dist(args: ScriptArgs) -> None:
 def _train(args: ScriptArgs) -> None:
     if args.hopper_mxfp4 and args.lora_routed_experts and not args.lora_train_only:
         raise ValueError(
-            "H200 MXFP4 Marlin rollout does not support serving Ergo routed-expert LoRA; "
+            "Hopper MXFP4 Marlin rollout does not support serving Ergo routed-expert LoRA; "
             "pass --no-lora-routed-experts, use --rollout-bf16 with a BF16 checkpoint, or run on Blackwell"
         )
     is_debug = args.mode == "debug_minimal"
@@ -334,7 +335,7 @@ def _train(args: ScriptArgs) -> None:
     else:
         dataset, input_key = Path(args.data_dir) / "dapo-math-17k" / "dapo-math-17k.jsonl", "prompt"
 
-    # the full model and H200 MXFP4 loads read the trainer base straight from --hf-checkpoint via mbridge expert slabs
+    # the full model and Hopper MXFP4 loads read the trainer base straight from --hf-checkpoint via mbridge expert slabs
     ref_load = (
         f"{args.model_dir}/{args.model_name}_torch_dist"
         if args.is_4layer and not args.hopper_mxfp4
@@ -461,7 +462,7 @@ def _train(args: ScriptArgs) -> None:
         f"--num-gpus-per-node {args.num_gpus_per_node} "
     )
     if not args.is_4layer:
-        # H200 cannot hold both copies on the GPU during colocated handoff; keep their overlap in host memory.
+        # Hopper cannot hold both copies on the GPU during colocated handoff; keep their overlap in host memory.
         misc_args += f"--colocate-memory-peak-device {'cpu' if args.is_hopper else 'gpu'} "
     if not args.rollout_bf16:
         # Quantized rollout weights need not match the trainer's storage format.

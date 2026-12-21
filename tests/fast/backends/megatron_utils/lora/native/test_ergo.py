@@ -182,3 +182,40 @@ def test_routed_expert_adapter_round_trips_and_applies_each_experts_factors(ep_s
             ]
         )
         torch.testing.assert_close(delta, expected)
+
+
+def test_mxfp4_expert_hosts_get_bf16_adapters_of_the_logical_width(monkeypatch):
+    """Frozen MXFP4 hosts hold uint8 rows narrower than the expert's input; the adapters take the host's input width
+    and compute dtype, and keep .allreduce=False for DDP and checkpointing."""
+    from megatron.core import parallel_state
+
+    monkeypatch.setattr(parallel_state, "get_expert_model_parallel_world_size", lambda: 1)
+    mlp = torch.nn.Module()
+    mlp.experts = torch.nn.Module()
+    mlp.experts.num_local_experts = NUM_EXPERTS
+    for attr, out_features, in_features in (("linear_fc1", 12, 64), ("linear_fc2", 64, 32)):
+        host = torch.nn.Module()
+        host.in_features, host.params_dtype = in_features, torch.bfloat16
+        for index in range(NUM_EXPERTS):
+            rows = torch.zeros(out_features, in_features // 2 + in_features // 32, dtype=torch.uint8)
+            weight = torch.nn.Parameter(rows, requires_grad=False)
+            weight.allreduce = False
+            host.register_parameter(f"weight{index}", weight)
+        setattr(mlp.experts, attr, host)
+    context = AttachContext(
+        lora=LoRAConfig(
+            rank=RANK, alpha=8, dropout=0.0, target_modules=(f"{EXPERT_PREFIX}up_proj", f"{EXPERT_PREFIX}down_proj")
+        ),
+        transformer_config=SimpleNamespace(),
+        tp_size=1,
+        tp_rank=0,
+        naming=SimpleNamespace(block_prefix=lambda layer, parameter, leaves: EXPERT_PREFIX),
+    )
+
+    assert MODEL_SPECS["ergo"].experts.attach(mlp, None, context) == 2
+
+    fc1, fc2 = mlp.experts.lora_fc1_adapter, mlp.experts.lora_fc2_adapter
+    assert fc1.lora_A.shape == (NUM_EXPERTS, RANK, 64) and fc1.lora_B.shape == (NUM_EXPERTS, 12, RANK)
+    assert fc2.lora_A.shape == (NUM_EXPERTS, RANK, 32) and fc2.lora_B.shape == (NUM_EXPERTS, 64, RANK)
+    parameters = [*fc1.parameters(), *fc2.parameters()]
+    assert all(p.dtype == torch.bfloat16 and p.allreduce is False and p.requires_grad for p in parameters)

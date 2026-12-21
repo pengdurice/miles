@@ -1,4 +1,5 @@
 import copy
+import logging
 from functools import partial
 
 import torch
@@ -11,8 +12,14 @@ from megatron.core.transformer.utils import is_layer_window_attention
 from megatron.training.arguments import core_transformer_config_from_args
 
 from miles.backends.megatron_utils.fp32_param_utils import mark_param_dtype
+from miles.backends.megatron_utils.megatron_config import has_hf_checkpoint
+from miles.utils.hf_utils.config import load_hf_config
+from miles.utils.lora.utils import exports_hf_snapshots, is_lora_enabled
 from miles_plugins.models.ergo.layers import ErgoMoELayer, ErgoTransformerLayer
 from miles_plugins.models.ergo.ops import ErgoCastRMSNorm, ErgoRMSNorm
+from miles_plugins.models.kimi_k3.mxfp4_experts import MXFP4ColumnParallelGroupedLinear, MXFP4RowParallelGroupedLinear
+
+logger = logging.getLogger(__name__)
 
 
 def check_ergo_config(config) -> None:
@@ -29,7 +36,26 @@ def check_ergo_config(config) -> None:
     assert config.moe_router_dtype == "fp32"
 
 
-def build_ergo_spec(config, vp_stage=None):
+def frozen_experts_are_mxfp4(args) -> bool:
+    """Whether the trainer keeps the routed experts as the MXFP4 release's bytes, a quarter of BF16.
+
+    Only a LoRA actor can, because its routed experts never train. Any other run decodes the release to BF16, and so
+    does a LoRA run that writes HF snapshots, which merge the adapters into BF16 experts.
+    """
+    load_path = getattr(args.backend, "load", None)  # config-access-exempt: conversion configs omit runtime load
+    if not has_hf_checkpoint(load_path):
+        return False
+    quantization = getattr(
+        load_hf_config(load_path), "quantization_config", None
+    )  # config-access-exempt: the BF16 release has no quantization_config
+    if not quantization or quantization["quant_method"] != "mxfp4":
+        return False
+    if not hasattr(args, "lora_rank"):  # config-access-exempt: conversion configs omit LoRA fields
+        return False
+    return is_lora_enabled(args) and args.trainer_role == "actor" and not exports_hf_snapshots(args)
+
+
+def build_ergo_spec(config, vp_stage=None, *, mxfp4_experts: bool = False):
     block_spec = get_gpt_decoder_block_spec(config, use_transformer_engine=True, vp_stage=vp_stage)
     layer_specs = []
     for layer_spec in block_spec.layer_specs:
@@ -48,6 +74,11 @@ def build_ergo_spec(config, vp_stage=None):
         mlp_submodules = submodules.mlp.keywords["submodules"]
         if submodules.mlp.func is MoELayer:
             submodules.mlp = partial(ErgoMoELayer, submodules=mlp_submodules)
+            if mxfp4_experts:
+                # partial(TEGroupedMLP, submodules=...)
+                experts = mlp_submodules.experts.keywords["submodules"]
+                experts.linear_fc1 = MXFP4ColumnParallelGroupedLinear
+                experts.linear_fc2 = MXFP4RowParallelGroupedLinear
         else:
             mlp_submodules.linear_fc1 = TEColumnParallelLinear
         layer_specs.append(layer_spec)
@@ -56,11 +87,19 @@ def build_ergo_spec(config, vp_stage=None):
     return block_spec
 
 
-def build_ergo_model(config, *, vocab_size: int, max_sequence_length: int, rotary_base: float, **kwargs) -> GPTModel:
+def build_ergo_model(
+    config,
+    *,
+    vocab_size: int,
+    max_sequence_length: int,
+    rotary_base: float,
+    mxfp4_experts: bool = False,
+    **kwargs,
+) -> GPTModel:
     check_ergo_config(config)
     model = GPTModel(
         config=config,
-        transformer_layer_spec=build_ergo_spec(config, vp_stage=kwargs.get("vp_stage")),
+        transformer_layer_spec=build_ergo_spec(config, vp_stage=kwargs.get("vp_stage"), mxfp4_experts=mxfp4_experts),
         vocab_size=vocab_size,
         max_sequence_length=max_sequence_length,
         position_embedding_type="rope",
@@ -75,11 +114,14 @@ def build_ergo_model(config, *, vocab_size: int, max_sequence_length: int, rotar
 
 
 def ergo_model_provider(pre_process=True, post_process=True, vp_stage=None, *, args) -> GPTModel:
+    mxfp4_experts = frozen_experts_are_mxfp4(args)
+    logger.info(f"Ergo routed experts are held as {'frozen MXFP4 bytes' if mxfp4_experts else 'BF16'}")
     return build_ergo_model(
         core_transformer_config_from_args(args.backend),
         vocab_size=args.backend.padded_vocab_size,
         max_sequence_length=args.backend.max_position_embeddings,
         rotary_base=args.backend.rotary_base,
+        mxfp4_experts=mxfp4_experts,
         pre_process=pre_process,
         post_process=post_process,
         vp_stage=vp_stage,

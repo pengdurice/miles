@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from collections import defaultdict
 
 import torch
@@ -10,19 +11,24 @@ from safetensors import safe_open
 
 from mbridge.core import LLMBridge, register_model
 from mbridge.core.safetensor_io import SafeTensorIO
-from miles.utils.mxfp4 import MXFP4_GROUP_SIZE, dequantize_mxfp4
+from miles.utils.mxfp4 import MXFP4_GROUP_SIZE, dequantize_mxfp4, pack_mxfp4_rows
 from miles_plugins.models.ergo import weight_mapping
 
 _VOCAB_PADDED_NAMES = ("embedding.word_embeddings.weight", "output_layer.weight")
+_ROUTED_EXPERT_WEIGHT = re.compile(r"\.mlp\.experts\.linear_fc[12]\.weight\d+$")
 
 
 class _ErgoSafeTensorIO(SafeTensorIO):
     """Reads either layout of the Ergo checkpoint: the HF release (model.safetensors.index.json, whole expert
     stacks) or the raw export (ergo_export_manifest.json, each expert stack stored as slabs `<stack>[first:end]`).
-    A requested slab is read from the stored tensor that holds it, without the rest of that tensor."""
+    A requested slab is read from the stored tensor that holds it, without the rest of that tensor.
 
-    def __init__(self, hf_dir: str) -> None:
+    An MXFP4 slab loads as BF16 `[experts, in, out]`, or with `keep_mxfp4` as the one expert's packed
+    `[out, in/2 + in/32]` rows (miles.utils.mxfp4.pack_mxfp4_rows)."""
+
+    def __init__(self, hf_dir: str, *, keep_mxfp4: bool = False) -> None:
         super().__init__(hf_dir)
+        self.keep_mxfp4 = keep_mxfp4
         self.index = {}
         # stack -> [(first, end, stored name, shard)]; end None: the whole stack is stored as one tensor
         self.slabs = defaultdict(list)
@@ -67,6 +73,11 @@ class _ErgoSafeTensorIO(SafeTensorIO):
                     weights[name] = f.get_tensor(name)
                 continue
             local = self._read_slab(stack, slab)
+            if self.keep_mxfp4:
+                assert local.dtype == torch.uint8, f"{name} is {local.dtype}, but the model keeps its experts as MXFP4"
+                (codes,), (scales,) = local, self._read_slab(stack + "_scale", slab)
+                weights[name] = pack_mxfp4_rows(codes, scales, MXFP4_GROUP_SIZE)
+                continue
             if local.dtype == torch.uint8:
                 # The MXFP4 release packs [expert, out, in/2]. The bridge consumes [expert, in, out].
                 scales = self._read_slab(stack + "_scale", slab)
@@ -78,6 +89,7 @@ class _ErgoSafeTensorIO(SafeTensorIO):
 @register_model("ergo")
 class ErgoBridge(LLMBridge):
     _CONFIG_MAPPING = {**LLMBridge._CONFIG_MAPPING, "attention_dropout": ("attention_dropout", 0.0)}
+    _keep_mxfp4 = False
 
     def _build_config(self):
         hf_config = self.hf_config
@@ -92,8 +104,20 @@ class ErgoBridge(LLMBridge):
             moe_router_topk=hf_config.num_experts_per_tok,
         )
 
+    def load_weights(self, models, weights_path: str, *args, **kwargs) -> None:
+        # frozen MXFP4 experts (miles_plugins.models.ergo.model) take the checkpoint's bytes, BF16 ones their values
+        chunks = [models] if isinstance(models, torch.nn.Module) else models
+        expert_dtypes = {
+            param.dtype
+            for chunk in chunks
+            for name, param in chunk.named_parameters()
+            if _ROUTED_EXPERT_WEIGHT.search(name)
+        }
+        self._keep_mxfp4 = expert_dtypes == {torch.uint8}
+        super().load_weights(models, weights_path, *args, **kwargs)
+
     def _get_safetensor_io(self, weights_path: str):
-        return _ErgoSafeTensorIO(self._get_actual_hf_path(weights_path))
+        return _ErgoSafeTensorIO(self._get_actual_hf_path(weights_path), keep_mxfp4=self._keep_mxfp4)
 
     def _weight_name_mapping_mcore_to_hf(self, mcore_weights_name: str) -> list[str]:
         return [weight_mapping.hf_name(mcore_weights_name)]
@@ -102,6 +126,9 @@ class ErgoBridge(LLMBridge):
         # the load casts to the param dtype, so the fp32 embedding and norms stay fp32 (mbridge's own vocab
         # padding would round them to bf16 first)
         (hf_weight,) = hf_weights
+        if hf_weight.dtype == torch.uint8:
+            # packed MXFP4 rows are already [out, in], the Megatron layout
+            return hf_weight
         if mcore_weights_name in _VOCAB_PADDED_NAMES:
             assert hf_weight.shape[0] == self.vocab_size
             return torch.cat(

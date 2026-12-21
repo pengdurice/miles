@@ -34,9 +34,10 @@ def test_blackwell_defaults_stay_on_online_mxfp8_deep_gemm_and_gpu_peak(monkeypa
     assert "--target-modules all-linear" in full_model
 
 
-def test_h200_defaults_switch_to_mxfp4_marlin_fa3_and_cpu_peak(monkeypatch, tmp_path):
-    """H200 uses Marlin/FA3/MXFP4 with direct HF ref-load and host-side colocate handoff."""
-    four_layer = _train_command(monkeypatch, tmp_path, {"hardware": "H200"})
+@pytest.mark.parametrize("hardware", ["H100", "H200"])
+def test_hopper_defaults_switch_to_mxfp4_marlin_fa3_and_cpu_peak(monkeypatch, tmp_path, hardware):
+    """H100 and H200 use Marlin/FA3/MXFP4 with direct HF ref-load and host-side colocate handoff."""
+    four_layer = _train_command(monkeypatch, tmp_path, {"hardware": hardware})
     assert "--sglang-moe-runner-backend marlin" in four_layer
     assert "--sglang-attention-backend fa3" in four_layer
     assert "--sglang-quantization mxfp4" in four_layer
@@ -45,7 +46,7 @@ def test_h200_defaults_switch_to_mxfp4_marlin_fa3_and_cpu_peak(monkeypatch, tmp_
     full_model = _train_command(
         monkeypatch,
         tmp_path,
-        {"hardware": "H200", "model_name": "Ergo", "num_nodes": 2, "num_gpus_per_node": 8},
+        {"hardware": hardware, "model_name": "Ergo", "num_nodes": 2, "num_gpus_per_node": 8},
     )
     assert "--colocate-memory-peak-device cpu" in full_model
 

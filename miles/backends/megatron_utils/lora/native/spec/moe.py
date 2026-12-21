@@ -171,11 +171,20 @@ class ErgoExpertsSpec:
             prefix = context.naming.block_prefix(layer, host.weight0, [leaf])
             if not context.lora.selects(f"{prefix}{leaf}"):
                 continue
-            out_features, in_features = host.weight0.shape
+            reference = host.weight0
+            out_features, in_features = reference.shape
+            if reference.dtype == torch.uint8:
+                # frozen MXFP4 bytes: fewer columns than the BF16 input, and no dtype the adapter could take
+                in_features = host.in_features
+                reference = reference.new_empty((), dtype=host.params_dtype)
+                if hasattr(
+                    host.weight0, "allreduce"
+                ):  # config-access-exempt: Megatron DDP marks expert weights with .allreduce
+                    reference.allreduce = host.weight0.allreduce
             adapter = LoRAPerExpertLinear(
                 hf_prefix=prefix,
                 hf_leaf=leaf,
-                reference=host.weight0,
+                reference=reference,
                 context=context,
                 num_local_experts=experts.num_local_experts,
                 in_features=in_features,
